@@ -1,4 +1,26 @@
 import { Info, ProviderContext } from "../types";
+import { throwProviderError } from "../providerErrors";
+
+const DEFAULT_BASE_URL = "https://fli.cx";
+
+async function resolveBaseUrl(providerContext: ProviderContext): Promise<string> {
+  const configured = await providerContext.kvStore.get<string>("baseUrlOverride");
+  const legacy = await providerContext.kvStore.get<string>("baseUrl");
+  const override =
+    typeof configured === "string" && configured.trim() ? configured : legacy;
+  const baseUrl =
+    typeof override === "string" && override.trim()
+      ? override.trim()
+      : DEFAULT_BASE_URL;
+  return baseUrl.replace(/\/+$/, "");
+}
+
+function resolveUrl(path: string, baseUrl: string): string {
+  if (path.startsWith("//")) return `https:${path}`;
+  return /^https?:\/\//i.test(path)
+    ? path
+    : `${baseUrl}${path.startsWith("/") ? "" : "/"}${path}`;
+}
 
 export const getMeta = async function ({
   link,
@@ -7,26 +29,53 @@ export const getMeta = async function ({
   link: string;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  // Fetch and parse metadata for the item using axios and cheerio
-  // const { axios, cheerio } = providerContext;
-  
+  const baseUrl = await resolveBaseUrl(providerContext);
+  const target = resolveUrl(link, baseUrl);
+  const { axios, cheerio, commonHeaders } = providerContext;
+  let html: string;
+
+  try {
+    const response = await axios.get<string>(target, {
+      headers: { ...commonHeaders, Referer: `${baseUrl}/` },
+    });
+    html = response.data;
+  } catch (error) {
+    throwProviderError("Flicx", "getMeta", error);
+  }
+
+  const $ = cheerio.load(html);
+  const title =
+    $('meta[property="og:title"]').attr("content")?.trim() ||
+    $("h1").first().text().trim() ||
+    $("title").first().text().trim() ||
+    "Untitled";
+  const synopsis =
+    $('meta[property="og:description"]').attr("content")?.trim() ||
+    $('meta[name="description"]').attr("content")?.trim() ||
+    "";
+  const imagePath =
+    $('meta[property="og:image"]').attr("content") ||
+    $("img").first().attr("src") ||
+    "";
+  const isSeries = target.includes("/tv") || target.includes("/series");
+  const imdbId = html.match(/\btt\d{7,10}\b/i)?.[0] || "";
+
   return {
-    title: "Example Content",
-    synopsis: "This is an example synopsis for the Vega App Provider Template. Once you have tested this, delete this example provider and create your own!",
-    image: "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba",
-    imdbId: "tt1234567",
-    type: "movie",
+    title,
+    synopsis,
+    image: imagePath ? resolveUrl(imagePath, baseUrl) : "",
+    imdbId,
+    type: isSeries ? "series" : "movie",
     linkList: [
       {
-        title: "Movie Links",
+        title: "Watch Now",
         directLinks: [
           {
-            link: "https://example.com/stream-1",
-            title: "Play Movie",
-            type: "movie",
+            title: "Watch on Flicx",
+            link: target,
+            type: isSeries ? "series" : "movie",
           },
         ],
-        quality: "1080p",
       },
     ],
   };

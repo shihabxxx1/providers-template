@@ -1,8 +1,34 @@
 import { Stream, ProviderContext } from "../types";
+import { throwProviderError } from "../providerErrors";
+
+const DEFAULT_BASE_URL = "https://fli.cx";
+
+async function resolveBaseUrl(providerContext: ProviderContext): Promise<string> {
+  const configured = await providerContext.kvStore.get<string>("baseUrlOverride");
+  const legacy = await providerContext.kvStore.get<string>("baseUrl");
+  const override =
+    typeof configured === "string" && configured.trim() ? configured : legacy;
+  const baseUrl =
+    typeof override === "string" && override.trim()
+      ? override.trim()
+      : DEFAULT_BASE_URL;
+  return baseUrl.replace(/\/+$/, "");
+}
+
+function resolveUrl(path: string, baseUrl: string): string {
+  if (path.startsWith("//")) return `https:${path}`;
+  return /^https?:\/\//i.test(path)
+    ? path
+    : `${baseUrl}${path.startsWith("/") ? "" : "/"}${path}`;
+}
+
+function qualityFromUrl(url: string): string | undefined {
+  const match = url.match(/(?:2160|1080|720|480|360)p?/i);
+  return match?.[0].replace(/p$/i, "");
+}
 
 export const getStream = async function ({
   link,
-  type,
   signal,
   providerContext,
   isDownload,
@@ -13,19 +39,44 @@ export const getStream = async function ({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  // Use the link to fetch streaming sources
-  // If isDownload is true, you can place download-friendly/fast direct servers at the top.
-  // Omit streams with drm when isDownload is true (DRM playback is online-only).
-  // Return all applicable servers; the app uses the 1st server for quick download
-  // or lets the user choose from all returned servers in the download dialog.
-  // For ClearKey and license-server DRM examples, see docs/provider-drm.md.
-  // Add optional drm to a Stream result; no native DRM imports are needed here.
-  return [
-    {
-      server: "ExampleServer",
-      link: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
-      type: "m3u8",
-      quality: "1080",
-    },
-  ];
+  const baseUrl = await resolveBaseUrl(providerContext);
+  const target = resolveUrl(link, baseUrl);
+  let html: string;
+
+  if (/\.(?:m3u8|mp4)(?:[?#]|$)/i.test(target)) {
+    html = target;
+  } else {
+    const { axios, commonHeaders } = providerContext;
+    try {
+      const response = await axios.get<string>(target, {
+        headers: { ...commonHeaders, Referer: `${baseUrl}/` },
+        signal,
+      });
+      html = response.data;
+    } catch (error) {
+      throwProviderError("Flicx", "getStream", error);
+    }
+  }
+
+  const isDirectLink = /\.(?:m3u8|mp4)(?:[?#]|$)/i.test(target);
+  const matches = isDirectLink
+    ? []
+    : html.match(/https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*/gi) || [];
+  const urls = isDirectLink ? [target] : Array.from(new Set(matches));
+
+  const streams: Stream[] = urls.map((url) => ({
+    server: "Flicx",
+    link: url,
+    type: /\.m3u8(?:[?#]|$)/i.test(url) ? "m3u8" : "mp4",
+    quality: qualityFromUrl(url),
+    headers: { ...providerContext.commonHeaders, Referer: `${baseUrl}/` },
+  }));
+
+  return streams.sort((a, b) => {
+    const aIsMp4 = a.type === "mp4";
+    const bIsMp4 = b.type === "mp4";
+    return isDownload
+      ? Number(bIsMp4) - Number(aIsMp4)
+      : Number(aIsMp4) - Number(bIsMp4);
+  });
 };
