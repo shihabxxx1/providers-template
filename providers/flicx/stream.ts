@@ -4,8 +4,9 @@ import { throwProviderError } from "../providerErrors";
 const DEFAULT_BASE_URL = "https://fli.cx";
 
 async function resolveBaseUrl(providerContext: ProviderContext): Promise<string> {
-  const configured = await providerContext.kvStore.get<string>("baseUrlOverride");
-  const legacy = await providerContext.kvStore.get<string>("baseUrl");
+  const store = providerContext.kvStore;
+  const configured = await store?.get?.<string>("baseUrlOverride");
+  const legacy = await store?.get?.<string>("baseUrl");
   const override =
     typeof configured === "string" && configured.trim() ? configured : legacy;
   const baseUrl =
@@ -25,6 +26,63 @@ function resolveUrl(path: string, baseUrl: string): string {
 function qualityFromUrl(url: string): string | undefined {
   const match = url.match(/(?:2160|1080|720|480|360)p?/i);
   return match?.[0].replace(/p$/i, "");
+}
+
+function addMediaUrl(
+  value: string | undefined,
+  pageUrl: string,
+  urls: Set<string>,
+): void {
+  if (!value) return;
+
+  const candidate = value
+    .trim()
+    .replace(/\\u002f/gi, "/")
+    .replace(/\\\//g, "/")
+    .replace(/&amp;/gi, "&")
+    .replace(/[),;]+$/, "");
+  if (!candidate) return;
+
+  try {
+    const url = new URL(candidate, pageUrl);
+    if (
+      /^https?:$/.test(url.protocol) &&
+      /\.(?:m3u8|mp4)$/i.test(url.pathname)
+    ) {
+      urls.add(url.toString());
+    }
+  } catch {
+    return;
+  }
+}
+
+function extractMediaUrls(
+  html: string,
+  pageUrl: string,
+  providerContext: ProviderContext,
+): string[] {
+  const urls = new Set<string>();
+  const normalizedHtml = html
+    .replace(/\\u002f/gi, "/")
+    .replace(/\\\//g, "/")
+    .replace(/&amp;/gi, "&");
+
+  // Keep the legacy extractor's absolute-URL pattern for links embedded in scripts.
+  const matches =
+    normalizedHtml.match(/https?:\/\/[^"'\s]+\.(?:m3u8|mp4)[^"'\s]*/gi) || [];
+  matches.forEach((url) => addMediaUrl(url, pageUrl, urls));
+
+  const $ = providerContext.cheerio.load(html);
+  $("video, source, iframe, a[href], [data-src], [data-url]").each(
+    (_, element) => {
+      const node = $(element);
+      ["src", "data-src", "href", "data-url"].forEach((attribute) => {
+        addMediaUrl(node.attr(attribute), pageUrl, urls);
+      });
+    },
+  );
+
+  return Array.from(urls);
 }
 
 export const getStream = async function ({
@@ -58,11 +116,10 @@ export const getStream = async function ({
     }
   }
 
-  const isDirectLink = /\.(?:m3u8|mp4)(?:[?#]|$)/i.test(target);
-  const matches = isDirectLink
-    ? []
-    : html.match(/https?:\/\/[^"'\s<>]+\.(?:m3u8|mp4)[^"'\s<>]*/gi) || [];
-  const urls = isDirectLink ? [target] : Array.from(new Set(matches));
+  const urls = extractMediaUrls(html, target, providerContext);
+  if (/\.(?:m3u8|mp4)(?:[?#]|$)/i.test(target) && !urls.includes(target)) {
+    urls.unshift(target);
+  }
 
   const streams: Stream[] = urls.map((url) => ({
     server: "Flicx",
